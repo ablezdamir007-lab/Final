@@ -21,6 +21,7 @@
 
 ## Структура
 - `train.py` — обучение, оценка метрик и FPS.
+- `cbam.py` — модуль CBAM и trainer, добавляющий его в модель.
 - `report/report.md` — отчёт.
 - `requirements.txt` — зависимости.
 

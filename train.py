@@ -15,7 +15,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 from ultralytics import YOLO
-from ultralytics.nn.modules import C2f
+
+from cbam import CBAMTrainer
 
 SEED = 42
 DATA = "coco8.yaml"
@@ -23,37 +24,8 @@ IMG_SIZE = 640
 EPOCHS = 30
 BATCH = 8
 WORKERS = 2
-PROJECT = "runs"
+PROJECT = str(Path("runs").resolve())
 DEVICE = 0 if torch.cuda.is_available() else "cpu"
-
-
-class CBAM(nn.Module):
-    """Channel + spatial attention for 2D feature maps."""
-
-    def __init__(self, channels: int, reduction: int = 16, kernel_size: int = 7):
-        super().__init__()
-        hidden = max(channels // reduction, 8)
-        self.avg_pool = nn.AdaptiveAvgPool2d(1)
-        self.max_pool = nn.AdaptiveMaxPool2d(1)
-        self.mlp = nn.Sequential(
-            nn.Conv2d(channels, hidden, 1, bias=False),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(hidden, channels, 1, bias=False),
-        )
-        self.spatial = nn.Conv2d(
-            2, 1, kernel_size, padding=kernel_size // 2, bias=False
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        channel = torch.sigmoid(
-            self.mlp(self.avg_pool(x)) + self.mlp(self.max_pool(x))
-        )
-        x = x * channel
-        spatial = torch.cat(
-            [torch.mean(x, dim=1, keepdim=True), torch.max(x, dim=1, keepdim=True)[0]],
-            dim=1,
-        )
-        return x * torch.sigmoid(self.spatial(spatial))
 
 
 def set_seed(seed: int = SEED) -> None:
@@ -62,26 +34,6 @@ def set_seed(seed: int = SEED) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
-
-def attach_cbam(model: YOLO, max_blocks: int = 3) -> int:
-    """Attach trainable CBAM modules to the first C2f blocks in the backbone."""
-    count = 0
-    for module in model.model.modules():
-        if isinstance(module, C2f) and count < max_blocks:
-            channels = module.cv2.conv.out_channels
-            attention = CBAM(channels)
-            module.add_module("attention_cbam", attention)
-            original_forward = module.forward
-
-            def wrapped_forward(x, _original=original_forward, _attention=attention):
-                return _attention(_original(x))
-
-            module.forward = wrapped_forward
-            count += 1
-    if count == 0:
-        raise RuntimeError("No C2f modules found; check the installed Ultralytics version.")
-    return count
 
 
 def extract_metrics(metrics) -> dict[str, float]:
@@ -142,9 +94,8 @@ def main() -> None:
 
     print("Training YOLOv8n + CBAM...")
     modified = YOLO("yolov8n.pt")
-    inserted = attach_cbam(modified, max_blocks=3)
-    print(f"CBAM attached to {inserted} C2f blocks.")
     modified.train(
+        trainer=CBAMTrainer,
         data=DATA, epochs=EPOCHS, imgsz=IMG_SIZE, batch=BATCH,
         workers=WORKERS, seed=SEED, deterministic=True, device=DEVICE,
         optimizer="SGD", lr0=0.01, momentum=0.937,
@@ -153,11 +104,9 @@ def main() -> None:
     )
     modified_weights = Path(PROJECT) / "modified_yolov8n_cbam" / "weights" / "best.pt"
 
-    # Evaluate the baseline from its saved checkpoint. The modified model's
-    # architecture includes runtime forward wrappers; evaluate that live object
-    # in the same process rather than assuming the wrapper is reconstructed
-    # automatically from a standard YOLO checkpoint.
-    modified_eval = modified.val(data=DATA, imgsz=IMG_SIZE, batch=BATCH, device=DEVICE, plots=True)
+    modified_eval = YOLO(str(modified_weights)).val(
+        data=DATA, imgsz=IMG_SIZE, batch=BATCH, device=DEVICE, plots=True
+    )
 
     rows = [
         {
@@ -169,8 +118,8 @@ def main() -> None:
         {
             "Model": "YOLOv8n + CBAM",
             **extract_metrics(modified_eval),
-            "Parameters": count_parameters(modified),
-            "FPS": measure_fps(modified, DATA),
+            "Parameters": count_parameters(YOLO(str(modified_weights))),
+            "FPS": measure_fps(YOLO(str(modified_weights)), DATA),
         },
     ]
     output = Path(PROJECT) / "comparison_results.csv"
